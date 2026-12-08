@@ -1,54 +1,39 @@
 import shutil
 import subprocess
+from typing import Any
 
 import psutil
 from libqtile.log_utils import logger
 from qtile_extras.widget import AnimatedImage
-from qtile_lxa import __ASSETS_DIR__
+
+from .typing import RunCatConfig
 
 
 class RunCat(AnimatedImage):
-    defaults = [
-        ("resource", "cpu", "Resource controlling animation speed"),
-        ("poll_interval", 1.0, "Resource polling interval"),
-        ("idle_interval", 0.18, "Frame interval at minimum utilization"),
-        ("busy_interval", 0.035, "Frame interval at maximum utilization"),
-        ("resource_min", 0.0, "Resource value mapped to idle speed"),
-        ("resource_max", 100.0, "Resource value mapped to maximum speed"),
-        (
-            "filenames",
-            [
-                "/home/jackson/Documents/runcat_assets/frame_00.png",
-                "/home/jackson/Documents/runcat_assets/frame_01.png",
-                "/home/jackson/Documents/runcat_assets/frame_02.png",
-                "/home/jackson/Documents/runcat_assets/frame_03.png",
-                "/home/jackson/Documents/runcat_assets/frame_04.png",
-                "/home/jackson/Documents/runcat_assets/frame_05.png",
-            ],
-            "Cat Image frames",
-        ),
-    ]
+    def __init__(
+        self,
+        config: RunCatConfig | None = None,
+        **kwargs: Any,
+    ):
+        self.config = config or RunCatConfig()
 
-    RESOURCES = {
-        "cpu",
-        "cpu_temp",
-        "gpu",
-        "gpu_temp",
-        "ram",
-    }
-
-    def __init__(self, **config):
-        super().__init__(**config)
-        self.add_defaults(RunCat.defaults)
-
-        if self.resource not in self.RESOURCES:
-            raise ValueError(
-                f"Invalid RunCat resource: {self.resource!r}. "
-                f"Choose from: {', '.join(sorted(self.RESOURCES))}"
-            )
-
-        self._cpu_timer_started = False
+        self._resource_timer_started = False
         self._animation_started = False
+
+        kwargs.setdefault(
+            "filenames",
+            [str(path) for path in self.config.filenames],
+        )
+        kwargs.setdefault("loop_count", self.config.loop_count)
+        kwargs.setdefault("frame_interval", self.config.frame_interval)
+        kwargs.setdefault("scale", self.config.scale)
+        kwargs.setdefault("margin", self.config.margin)
+
+        super().__init__(**kwargs)
+
+    def log_errors(self, msg: str):
+        if self.config.enable_logger:
+            logger.error(msg)
 
     def _configure(self, qtile, bar):
         super()._configure(qtile, bar)
@@ -56,14 +41,18 @@ class RunCat(AnimatedImage):
         if not self._animation_started:
             self._animation_started = True
 
-            if self.resource == "cpu":
+            if self.config.resource == "cpu":
                 psutil.cpu_percent(interval=None)
 
             self.animate()
 
-        if not self._cpu_timer_started:
-            self._cpu_timer_started = True
-            self.timeout_add(self.poll_interval, self.update_resource)
+        if not self._resource_timer_started:
+            self._resource_timer_started = True
+
+            self.timeout_add(
+                self.config.poll_interval,
+                self.update_resource,
+            )
 
     def _queue_next(self):
         """Schedule the next frame using the current resource interval."""
@@ -81,11 +70,12 @@ class RunCat(AnimatedImage):
         self.index = (self.index + 1) % len(self.images)
         self.draw()
 
-    def get_cpu_temperature(self):
-        """Return CPU temperature in Celsius, or None."""
+    def get_cpu_temperature(self) -> float | None:
+        """Return CPU temperature in Celsius."""
         try:
             sensors = psutil.sensors_temperatures()
 
+            # AMD k10temp
             for name, entries in sensors.items():
                 if "k10temp" in name.lower():
                     for entry in entries:
@@ -94,6 +84,7 @@ class RunCat(AnimatedImage):
                         if label in ("tdie", "tctl"):
                             return entry.current
 
+            # Intel / other sensors
             for name, entries in sensors.items():
                 if any(word in name.lower() for word in ("coretemp", "cpu")):
                     for entry in entries:
@@ -102,12 +93,12 @@ class RunCat(AnimatedImage):
                         if "package" in label or "cpu" in label:
                             return entry.current
 
-        except (AttributeError, OSError):
-            pass
+        except (AttributeError, OSError) as e:
+            self.log_errors(f"CPU temperature read failed: {e}")
 
         return None
 
-    def get_gpu_metrics(self):
+    def get_gpu_metrics(self) -> tuple[float | None, float | None]:
         """Return NVIDIA GPU utilization and temperature."""
         if not shutil.which("nvidia-smi"):
             return None, None
@@ -128,30 +119,33 @@ class RunCat(AnimatedImage):
             values = result.stdout.strip().split(",")
 
             if len(values) >= 2:
-                gpu_load = float(values[0].strip())
-                gpu_temp = float(values[1].strip())
-                return gpu_load, gpu_temp
+                return (
+                    float(values[0].strip()),
+                    float(values[1].strip()),
+                )
 
-        except (subprocess.SubprocessError, ValueError, OSError):
-            logger.debug("Unable to read NVIDIA GPU metrics", exc_info=True)
+        except (subprocess.SubprocessError, ValueError, OSError) as e:
+            self.log_errors(f"GPU metrics read failed: {e}")
 
         return None, None
 
-    def get_resource_value(self):
-        """Return the selected resource's current value."""
-        if self.resource == "cpu":
+    def get_resource_value(self) -> float | None:
+        """Read the selected resource."""
+        resource = self.config.resource
+
+        if resource == "cpu":
             return psutil.cpu_percent(interval=None)
 
-        if self.resource == "cpu_temp":
+        if resource == "cpu_temp":
             return self.get_cpu_temperature()
 
-        if self.resource == "ram":
+        if resource == "ram":
             return psutil.virtual_memory().percent
 
-        if self.resource in ("gpu", "gpu_temp"):
+        if resource in ("gpu", "gpu_temp"):
             gpu_load, gpu_temp = self.get_gpu_metrics()
 
-            if self.resource == "gpu":
+            if resource == "gpu":
                 return gpu_load
 
             return gpu_temp
@@ -162,58 +156,37 @@ class RunCat(AnimatedImage):
         value = self.get_resource_value()
 
         if value is not None:
-            # Convert the selected resource value into a 0.0–1.0 ratio.
-            value_range = self.resource_max - self.resource_min
+            config = self.config
+
+            value_range = config.resource_max - config.resource_min
 
             if value_range > 0:
-                ratio = (value - self.resource_min) / value_range
+                ratio = (value - config.resource_min) / value_range
             else:
                 ratio = 0.0
 
             ratio = max(0.0, min(ratio, 1.0))
             ratio = ratio**0.8
 
-            # Higher resource usage means faster animation.
-            interval = self.idle_interval - ratio * (
-                self.idle_interval - self.busy_interval
+            interval = config.idle_interval - ratio * (
+                config.idle_interval - config.busy_interval
             )
 
             self.frame_interval = max(
-                self.busy_interval,
-                min(interval, self.idle_interval),
+                config.busy_interval,
+                min(interval, config.idle_interval),
             )
 
-            logger.debug(
-                "RunCat %s: %.1f | ratio %.2f | interval %.3fs",
-                self.resource,
-                value,
-                ratio,
-                self.frame_interval,
-            )
+            if config.enable_logger:
+                logger.debug(
+                    "RunCat %s: %.1f | ratio %.2f | interval %.3fs",
+                    config.resource,
+                    value,
+                    ratio,
+                    self.frame_interval,
+                )
 
-        else:
-            logger.debug("RunCat: unable to read resource %s", self.resource)
-
-        self.timeout_add(self.poll_interval, self.update_resource)
-
-
-run_cat = RunCat(
-    filenames=[
-        "/home/jackson/Documents/runcat_assets/frame_00.png",
-        "/home/jackson/Documents/runcat_assets/frame_01.png",
-        "/home/jackson/Documents/runcat_assets/frame_02.png",
-        "/home/jackson/Documents/runcat_assets/frame_03.png",
-        "/home/jackson/Documents/runcat_assets/frame_04.png",
-        "/home/jackson/Documents/runcat_assets/frame_05.png",
-    ],
-    resource="cpu_temp",
-    resource_min=40,
-    resource_max=85,
-    loop_count=0,
-    frame_interval=0.18,
-    poll_interval=1.0,
-    idle_interval=0.18,
-    busy_interval=0.035,
-    scale=True,
-    margin=2,
-)
+        self.timeout_add(
+            self.config.poll_interval,
+            self.update_resource,
+        )
