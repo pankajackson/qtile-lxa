@@ -1,5 +1,5 @@
 services:
-  runner:
+  runner-qtile-lxa:
     image: github-runner-docker-local:latest
     build:
       context: .
